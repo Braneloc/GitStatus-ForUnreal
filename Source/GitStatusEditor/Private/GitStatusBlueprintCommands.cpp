@@ -10,6 +10,10 @@
 #include "FileHelpers.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
+#include "K2Node_ComponentBoundEvent.h"
+#include "K2Node_CallArrayFunction.h"
+#include "Components/BoxComponent.h"
+#include "Engine/CollisionProfile.h"
 #include "K2Node_Timeline.h"
 #include "Curves/CurveFloat.h"
 #include "Engine/TimelineTemplate.h"
@@ -273,8 +277,25 @@ namespace GitStatusBlueprintCommands
             Message = TEXT("Provide finite parent-local pivot coordinates X, Y and Offset (Z), in centimetres.");
             return false;
         }
+        const bool IsBox = Field(Request, TEXT("NodeType")) == TEXT("BoxTrigger");
         TArray<FString> Names;
         Field(Request, TEXT("Value")).ParseIntoArray(Names, TEXT(","), true);
+        FVector Extent = FVector::ZeroVector;
+        if (IsBox)
+        {
+            double ExtentX, ExtentY, ExtentZ;
+            if (Names.Num() != 3 || !LexTryParseString(ExtentX, *Names[0]) ||
+                !LexTryParseString(ExtentY, *Names[1]) || !LexTryParseString(ExtentZ, *Names[2]) ||
+                !FMath::IsFinite(ExtentX) || !FMath::IsFinite(ExtentY) || !FMath::IsFinite(ExtentZ) ||
+                ExtentX <= 0 || ExtentY <= 0 || ExtentZ <= 0 ||
+                ExtentX > 10000 || ExtentY > 10000 || ExtentZ > 10000)
+            {
+                Message = TEXT("BoxTrigger Value must contain three positive half-extents in centimetres.");
+                return false;
+            }
+            Extent = FVector(ExtentX, ExtentY, ExtentZ);
+            Names.Reset();
+        }
         TArray<USCS_Node*> Children;
         for (const FString& ChildName : Names)
         {
@@ -291,7 +312,7 @@ namespace GitStatusBlueprintCommands
             }
             Children.Add(Match);
         }
-        if (Children.IsEmpty() || Children.Num() > 128)
+        if ((!IsBox && Children.IsEmpty()) || Children.Num() > 128)
         {
             Message = TEXT("Select between 1 and 128 direct children in Value.");
             return false;
@@ -300,7 +321,7 @@ namespace GitStatusBlueprintCommands
         Blueprint->Modify();
         Script->Modify();
         Parent->Modify();
-        USCS_Node* Pivot = Script->CreateNode(USceneComponent::StaticClass(), MemberName);
+        USCS_Node* Pivot = Script->CreateNode(IsBox ? UBoxComponent::StaticClass() : USceneComponent::StaticClass(), MemberName);
         if (!Pivot)
         {
             Transaction.Cancel();
@@ -313,6 +334,16 @@ namespace GitStatusBlueprintCommands
         const FVector Position(X, Y, Z);
         PivotTemplate->SetRelativeLocation(Position);
         PivotTemplate->SetMobility(EComponentMobility::Movable);
+        if (UBoxComponent* Box = Cast<UBoxComponent>(PivotTemplate))
+        {
+            Box->InitBoxExtent(Extent);
+            Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+            Box->SetCollisionObjectType(ECC_WorldDynamic);
+            Box->SetCollisionResponseToAllChannels(ECR_Ignore);
+            Box->SetCollisionResponseToChannel(ECC_Pawn, ECR_Overlap);
+            Box->SetGenerateOverlapEvents(true);
+            Box->SetCanEverAffectNavigation(false);
+        }
         Parent->AddChildNode(Pivot, true);
         for (USCS_Node* Child : Children)
         {
@@ -423,7 +454,8 @@ namespace GitStatusBlueprintCommands
             }
         }
         if (Action == TEXT("BlueprintAddNode") && GraphName == TEXT("@Components") &&
-            Field(Request, TEXT("NodeType")) == TEXT("ScenePivot"))
+            (Field(Request, TEXT("NodeType")) == TEXT("ScenePivot") ||
+             Field(Request, TEXT("NodeType")) == TEXT("BoxTrigger")))
             return AddScenePivot(Blueprint, Request, Message);
 
         if (Action == TEXT("BlueprintCompile"))
@@ -565,14 +597,23 @@ namespace GitStatusBlueprintCommands
 
         const FString NodeType = Field(Request, TEXT("NodeType"));
         UFunction* Function = nullptr;
+        FObjectProperty* ComponentProperty = nullptr;
         const FString Member = Field(Request, TEXT("FunctionName"));
         const FName MemberName(*Member);
         double Duration = 0.4;
+        double Endpoint = 1.0;
         if (Add)
         {
             if (NodeType == TEXT("Timeline"))
             {
                 Request.TryGetNumberField(TEXT("Offset"), Duration);
+                const FString EndpointText = Field(Request, TEXT("Value"));
+                if (!EndpointText.IsEmpty() && (!LexTryParseString(Endpoint, *EndpointText) ||
+                    !FMath::IsFinite(Endpoint) || FMath::Abs(Endpoint) > 100000))
+                {
+                    Message = TEXT("Timeline endpoint must be a finite number within ±100000.");
+                    return false;
+                }
                 if (!Blueprint->UbergraphPages.Contains(Graph) || !IsIdentifier(Member) ||
                     HasMember(Blueprint, MemberName) ||
                     Blueprint->FindTimelineTemplateByVariableName(MemberName) ||
@@ -582,7 +623,22 @@ namespace GitStatusBlueprintCommands
                     return false;
                 }
             }
-            else if (NodeType == TEXT("CallFunction"))
+            else if (NodeType == TEXT("ComponentEvent"))
+            {
+                const FName ComponentName(*Field(Request, TEXT("ObjectPath")));
+                ComponentProperty = Blueprint->SkeletonGeneratedClass ?
+                    FindFProperty<FObjectProperty>(Blueprint->SkeletonGeneratedClass, ComponentName) : nullptr;
+                if (!Blueprint->UbergraphPages.Contains(Graph) || !ComponentProperty ||
+                    !ComponentProperty->PropertyClass->IsChildOf(UPrimitiveComponent::StaticClass()) ||
+                    (Member != TEXT("OnComponentBeginOverlap") && Member != TEXT("OnComponentEndOverlap")) ||
+                    !FindFProperty<FMulticastDelegateProperty>(ComponentProperty->PropertyClass, MemberName) ||
+                    FKismetEditorUtilities::FindBoundEventForComponent(Blueprint, MemberName, ComponentName))
+                {
+                    Message = TEXT("Expected a new overlap event on a local primitive component.");
+                    return false;
+                }
+            }
+            else if (NodeType == TEXT("CallFunction") || NodeType == TEXT("CallArrayFunction"))
             {
                 const FString ClassPath = Field(Request, TEXT("FunctionClass"));
                 if (ClassPath.StartsWith(TEXT("/Script/")) || ClassPath.StartsWith(TEXT("/Game/")))
@@ -591,7 +647,8 @@ namespace GitStatusBlueprintCommands
                     if (Class)
                         Function = Class->FindFunctionByName(FName(*Field(Request, TEXT("FunctionName"))));
                 }
-                if (!Function || !Function->HasAnyFunctionFlags(FUNC_BlueprintCallable | FUNC_BlueprintPure))
+                if (!Function || !Function->HasAnyFunctionFlags(FUNC_BlueprintCallable | FUNC_BlueprintPure) ||
+                    (NodeType == TEXT("CallArrayFunction") && !Function->HasMetaData(TEXT("ArrayParm"))))
                 {
                     Message = TEXT("Expected a Blueprint-callable function on a native or project class.");
                     return false;
@@ -619,7 +676,7 @@ namespace GitStatusBlueprintCommands
             }
             else if (NodeType != TEXT("SpawnActor") && NodeType != TEXT("Branch"))
             {
-                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet, Timeline.");
+                Message = TEXT("Supported node types: CallFunction, CallArrayFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet, Timeline, ComponentEvent.");
                 return false;
             }
         }
@@ -706,6 +763,28 @@ namespace GitStatusBlueprintCommands
                 Creator.Finalize();
                 Created = NewNode;
             }
+            else if (NodeType == TEXT("CallArrayFunction"))
+            {
+                FGraphNodeCreator<UK2Node_CallArrayFunction> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->SetFromFunction(Function);
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("ComponentEvent"))
+            {
+                const FName ComponentName = ComponentProperty->GetFName();
+                FKismetEditorUtilities::CreateNewBoundEventForClass(ComponentProperty->PropertyClass, MemberName,
+                    Blueprint, ComponentProperty);
+                const UK2Node_ComponentBoundEvent* Bound =
+                    FKismetEditorUtilities::FindBoundEventForComponent(Blueprint, MemberName, ComponentName);
+                Created = const_cast<UK2Node_ComponentBoundEvent*>(Bound);
+                if (!Created || Created->GetGraph() != Graph)
+                {
+                    Message = TEXT("Overlap event creation did not return a node in the requested graph. Inspect before retrying.");
+                    return false;
+                }
+            }
             else if (NodeType == TEXT("Timeline"))
             {
                 UTimelineTemplate* Template = FBlueprintEditorUtils::AddNewTimeline(Blueprint, MemberName);
@@ -721,7 +800,7 @@ namespace GitStatusBlueprintCommands
                 Track.SetTrackName(FName(TEXT("Progress")), Template);
                 Track.CurveFloat = NewObject<UCurveFloat>(Template, NAME_None, RF_Transactional);
                 const FKeyHandle StartKey = Track.CurveFloat->FloatCurve.AddKey(0.0f, 0.0f);
-                const FKeyHandle EndKey = Track.CurveFloat->FloatCurve.AddKey(static_cast<float>(Duration), 1.0f);
+                const FKeyHandle EndKey = Track.CurveFloat->FloatCurve.AddKey(static_cast<float>(Duration), static_cast<float>(Endpoint));
                 Track.CurveFloat->FloatCurve.SetKeyInterpMode(StartKey, RCIM_Cubic);
                 Track.CurveFloat->FloatCurve.SetKeyInterpMode(EndKey, RCIM_Cubic);
                 Track.CurveFloat->FloatCurve.SetKeyTangentMode(StartKey, RCTM_User);
@@ -774,7 +853,7 @@ namespace GitStatusBlueprintCommands
             Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
             ResultNode = Created->NodeGuid;
         }
-        if (Add && (NodeType == TEXT("CustomEvent") || NodeType == TEXT("Timeline")))
+        if (Add && (NodeType == TEXT("CustomEvent") || NodeType == TEXT("Timeline") || NodeType == TEXT("ComponentEvent")))
             FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
         else
             FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
