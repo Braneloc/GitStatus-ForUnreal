@@ -2,6 +2,10 @@
 
 A lightweight, **editor-only C++ Unreal Engine plugin** showing the current Git repository, branch, working-tree status, and how far the current branch is ahead of or behind the team's shared branch alongside the Level Editor's Play controls. No Blueprint nodes, GitHub login or network requests. Git status remains read-only.
 
+## Blueprint editing (0.5.0 source preview)
+
+Native graph inspection and editing, pin connections/defaults, compilation diagnostics and compilation-gated saves now use the existing local control interface. See [Blueprint commands](Tools/BLUEPRINT-COMMANDS.md). This branch is not a tested binary release; do not replace an installed plugin until a matching build and acceptance tests pass.
+
 ## Codex editor control (source version 0.4.0 — rebuild required)
 
 GitStatus 0.4.0 adds an allowlisted **local editor save/shutdown interface** that works while Unreal is open. It can save a named loaded asset or map, save the current level, save all dirty packages, shut down only when nothing is unsaved, or save all and shut down gracefully. Commands write JSON files into the project's `Saved/GitStatusControl` directory; the editor returns success/failure messages, so Codex can wait for a confirmed result. No arbitrary console commands or network listener are exposed.
