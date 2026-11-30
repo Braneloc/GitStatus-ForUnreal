@@ -10,6 +10,9 @@
 #include "FileHelpers.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
+#include "K2Node_Timeline.h"
+#include "Curves/CurveFloat.h"
+#include "Engine/TimelineTemplate.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "Components/ChildActorComponent.h"
@@ -401,9 +404,22 @@ namespace GitStatusBlueprintCommands
         UFunction* Function = nullptr;
         const FString Member = Field(Request, TEXT("FunctionName"));
         const FName MemberName(*Member);
+        double Duration = 0.4;
         if (Add)
         {
-            if (NodeType == TEXT("CallFunction"))
+            if (NodeType == TEXT("Timeline"))
+            {
+                Request.TryGetNumberField(TEXT("Offset"), Duration);
+                if (!Blueprint->UbergraphPages.Contains(Graph) || !IsIdentifier(Member) ||
+                    HasMember(Blueprint, MemberName) ||
+                    Blueprint->FindTimelineTemplateByVariableName(MemberName) ||
+                    !FMath::IsFinite(Duration) || Duration < 0.05 || Duration > 60.0)
+                {
+                    Message = TEXT("Timeline requires a new alphanumeric name, event graph and duration 0.05–60 seconds (Offset).");
+                    return false;
+                }
+            }
+            else if (NodeType == TEXT("CallFunction"))
             {
                 const FString ClassPath = Field(Request, TEXT("FunctionClass"));
                 if (ClassPath.StartsWith(TEXT("/Script/")) || ClassPath.StartsWith(TEXT("/Game/")))
@@ -440,7 +456,7 @@ namespace GitStatusBlueprintCommands
             }
             else if (NodeType != TEXT("SpawnActor") && NodeType != TEXT("Branch"))
             {
-                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet.");
+                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet, Timeline.");
                 return false;
             }
         }
@@ -527,6 +543,30 @@ namespace GitStatusBlueprintCommands
                 Creator.Finalize();
                 Created = NewNode;
             }
+            else if (NodeType == TEXT("Timeline"))
+            {
+                UTimelineTemplate* Template = FBlueprintEditorUtils::AddNewTimeline(Blueprint, MemberName);
+                if (!Template)
+                {
+                    Transaction.Cancel();
+                    Message = TEXT("Unable to create timeline template.");
+                    return false;
+                }
+                Template->Modify();
+                Template->TimelineLength = static_cast<float>(Duration);
+                FTTFloatTrack Track;
+                Track.SetTrackName(FName(TEXT("Progress")), Template);
+                Track.CurveFloat = NewObject<UCurveFloat>(Template, NAME_None, RF_Transactional);
+                Track.CurveFloat->FloatCurve.AddKey(0.0f, 0.0f);
+                Track.CurveFloat->FloatCurve.AddKey(static_cast<float>(Duration), 1.0f);
+                Template->FloatTracks.Add(Track);
+                FGraphNodeCreator<UK2Node_Timeline> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->TimelineName = MemberName;
+                NewNode->TimelineGuid = Template->TimelineGuid;
+                Creator.Finalize();
+                Created = NewNode;
+            }
             else if (NodeType == TEXT("CustomEvent"))
             {
                 FGraphNodeCreator<UK2Node_CustomEvent> Creator(*Graph);
@@ -567,7 +607,7 @@ namespace GitStatusBlueprintCommands
             Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
             ResultNode = Created->NodeGuid;
         }
-        if (Add && NodeType == TEXT("CustomEvent"))
+        if (Add && (NodeType == TEXT("CustomEvent") || NodeType == TEXT("Timeline")))
             FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
         else
             FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
