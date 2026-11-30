@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 6,
-  "VersionName": "0.4.0",
+  "Version": 7,
+  "VersionName": "0.5.0",
   "FriendlyName": "GitStatus",
-  "Description": "Git status toolbar plus local editor save and shutdown commands for Codex; no network listener or Git writes.",
+  "Description": "Git status toolbar and allowlisted local editor and Blueprint commands; no network listener or Git writes.",
   "Category": "Editor",
   "CreatedBy": "Braneloc and ChatGPT",
   "CanContainContent": false,
