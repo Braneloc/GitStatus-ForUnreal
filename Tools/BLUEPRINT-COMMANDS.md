@@ -1,4 +1,4 @@
-# Blueprint editor commands (GitStatus 0.5.0)
+# Blueprint editor commands (GitStatus 0.5.1)
 
 Source preview. Build and test on the matching Unreal installation before replacing any installed binary. The existing save/shutdown interface remains available. All Blueprint commands run on the editor thread and refuse Play mode. No arbitrary execution, network listener or Git write operations are added.
 
@@ -29,7 +29,7 @@ To repair an existing disconnected spawn node:
 3. Connect the verified execution pins using BlueprintConnect.
 4. Compile, review errors and warnings, then save only when successful.
 
-The existing SaveFile/SaveAll commands have unchanged semantics; use BlueprintSave for compilation-gated Blueprint saves. Graph edits use native schema validation and undo transactions. Initial node creation is deliberately limited; events, variable creation, graph creation and arbitrary node import are not supported yet.
+The existing SaveFile/SaveAll commands have unchanged semantics; use BlueprintSave for compilation-gated Blueprint saves. Graph edits use native schema validation and undo transactions. The 0.5.1 source preview also supports custom events, local member access, boolean members, float timelines, component inspection, movable pivots and pawn-overlap box triggers. Graph creation and arbitrary node import remain unsupported.
 
 ## Acceptance tests before deployment
 
@@ -40,3 +40,19 @@ The existing SaveFile/SaveAll commands have unchanged semantics; use BlueprintSa
 - Compile a valid and an invalid Blueprint; verify diagnostics and reject saving the invalid asset.
 - Confirm an interrupted result write does not replay an edit.
 - Verify existing toolbar and save/shutdown commands. Keep the previous binary until these tests pass.
+
+## 0.5.1 component and animation authoring
+
+All additions use the existing BlueprintInspect / BlueprintAddNode actions and confirmation and revision checks. These are editor-only features; no runtime plugin is needed.
+
+- BlueprintInspect with Graph=@Components and optional Offset returns 12 local construction-script nodes per page, transforms, parent, child class, mobility, Total, NextOffset and a component Revision.
+- BlueprintAddNode with Graph=@Components, Revision, NodeType=ScenePivot, FunctionName (new name), ObjectPath (local parent component name), Value (comma-separated distinct direct child names), X, Y, Offset (parent-local Z) groups only the selected children. Existing closed transforms are preserved; the pivot and selected descendants become movable. Sockets and absolute transforms are refused. Review child actor collision and their own root mobility separately.
+- BoxTrigger uses the same component arguments, but Value is three positive half-extents in centimetres. It is query-only, overlaps Pawn, and cannot affect navigation.
+- CustomEvent: FunctionName is a new alphanumeric event name; event graphs only.
+- VariableGet / VariableSet: FunctionName identifies an existing visible member; sets require writable members.
+- MemberBoolean: FunctionName is a new member name; Value is true or false.
+- Timeline: FunctionName is a new timeline name, Offset is duration in seconds (0.05–60; default 0.4); Value is optional numeric endpoint (default 1). Progress is a reversible float track with cubic endpoints.
+- ComponentEvent: ObjectPath is a local primitive component name; FunctionName is OnComponentBeginOverlap or OnComponentEndOverlap. Only new events are allowed.
+- CallArrayFunction: FunctionClass and FunctionName identify a Blueprint-callable array function.
+
+Inspect and compile after each structural operation, and save only after a successful compile. A successful compile does not establish the in-game behaviour: test on a disposable actor before using the gate prefab. Test undo, revision rejection, closed-transform preservation and trigger collisions before deployment. Do not distribute this preview without matching engine build and runtime acceptance.
