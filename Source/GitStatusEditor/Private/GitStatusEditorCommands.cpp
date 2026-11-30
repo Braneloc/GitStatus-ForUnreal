@@ -1,4 +1,5 @@
 #include "GitStatusEditorCommands.h"
+#include "GitStatusBlueprintCommands.h"
 
 #include "Editor.h"
 #include "FileHelpers.h"
@@ -214,6 +215,10 @@ namespace GitStatusCommands
         const FString ResultsDirectory = FPaths::Combine(ControlDirectory(), TEXT("Results"));
         IFileManager::Get().MakeDirectory(*ResultsDirectory, true);
 
+        // Claim before executing: a failed result write must never replay a graph edit.
+        const FString ClaimedFile = CommandFile + TEXT(".processing");
+        if (!IFileManager::Get().Move(*ClaimedFile, *CommandFile, false, false))
+            return;
         FString Content;
         FString Action;
         FString AssetPath;
@@ -222,7 +227,7 @@ namespace GitStatusCommands
         bool ExitEditor = false;
         bool Successful = false;
 
-        if (!FFileHelper::LoadFileToString(Content, *CommandFile))
+        if (!FFileHelper::LoadFileToString(Content, *ClaimedFile))
         {
             Message = TEXT("Unable to read command file.");
         }
@@ -254,7 +259,9 @@ namespace GitStatusCommands
                     }
                     else
                     {
-                        Successful = Execute(Action, AssetPath, Message, ExitEditor);
+                        Successful = Action.StartsWith(TEXT("Blueprint"))
+                            ? GitStatusBlueprintCommands::Execute(Action, AssetPath, *Request, Message)
+                            : Execute(Action, AssetPath, Message, ExitEditor);
                     }
                 }
             }
@@ -273,12 +280,12 @@ namespace GitStatusCommands
         if (!FFileHelper::SaveStringToFile(
                 ResultText, *ResultFile, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
         {
-            // Without acknowledgement, never shut down; retry writing on the next tick.
+            // Do not replay a mutation. Retain the claimed file for diagnosis.
             UE_LOG(LogTemp, Error, TEXT("GitStatus could not write command result: %s"), *ResultFile);
             return;
         }
 
-        IFileManager::Get().Delete(*CommandFile, false, true);
+        IFileManager::Get().Delete(*ClaimedFile, false, true);
         UE_LOG(LogTemp, Log, TEXT("GitStatus command %s: %s"), *Action, *Message);
         if (Successful && ExitEditor)
         {
