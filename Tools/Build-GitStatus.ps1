@@ -170,7 +170,7 @@ if ($dlls.Count -eq 0) {
 # Include the Codex command helper in binary-only packages as well.
 $packagedTools = Join-Path $packageFolder 'Tools'
 New-Item -ItemType Directory -Path $packagedTools -Force | Out-Null
-foreach ($toolFile in @('Invoke-GitStatusCommand.ps1', 'EDITOR-COMMANDS.md')) {
+foreach ($toolFile in @('Invoke-GitStatusCommand.ps1', 'EDITOR-COMMANDS.md', 'BLUEPRINT-COMMANDS.md')) {
     $sourcePath = Join-Path $sourceRoot (Join-Path 'Tools' $toolFile)
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
         throw "Required GitStatus control helper missing: $sourcePath"
