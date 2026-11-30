@@ -9,6 +9,14 @@
 #include "Engine/Blueprint.h"
 #include "FileHelpers.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_CustomEvent.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
+#include "Components/ChildActorComponent.h"
+#include "Components/SceneComponent.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "UObject/UnrealType.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_SpawnActorFromClass.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -135,6 +143,71 @@ namespace GitStatusBlueprintCommands
         return Object;
     }
 
+    bool IsIdentifier(const FString& Name)
+    {
+        if (Name.IsEmpty() || Name.Len() > 64 || !FChar::IsAlpha(Name[0]))
+            return false;
+        for (TCHAR Character : Name)
+            if (!FChar::IsAlnum(Character))
+                return false;
+        return true;
+    }
+
+    bool HasMember(UBlueprint* Blueprint, const FName Name)
+    {
+        return Blueprint->SkeletonGeneratedClass &&
+            (FindFProperty<FProperty>(Blueprint->SkeletonGeneratedClass, Name) ||
+             Blueprint->SkeletonGeneratedClass->FindFunctionByName(Name));
+    }
+
+    bool DescribeComponents(UBlueprint* Blueprint, const FJsonObject& Request, FString& Message)
+    {
+        USimpleConstructionScript* Script = Blueprint->SimpleConstructionScript;
+        if (!Script)
+        {
+            Message = TEXT("Blueprint has no local construction script.");
+            return false;
+        }
+        const auto& Nodes = Script->GetAllNodes();
+        double RequestedOffset = 0;
+        Request.TryGetNumberField(TEXT("Offset"), RequestedOffset);
+        const int32 Offset = static_cast<int32>(FMath::Clamp(RequestedOffset, 0.0, static_cast<double>(Nodes.Num())));
+        auto Result = MakeShared<FJsonObject>();
+        JsonArray Entries;
+        int32 Index = Offset;
+        for (; Index < Nodes.Num() && Entries.Num() < 12; ++Index)
+        {
+            USCS_Node* Node = Nodes[Index];
+            if (!Node || !Node->ComponentTemplate)
+                continue;
+            auto Entry = MakeShared<FJsonObject>();
+            Entry->SetStringField(TEXT("Name"), Node->GetVariableName().ToString());
+            Entry->SetStringField(TEXT("Class"), Node->ComponentTemplate->GetClass()->GetPathName());
+            for (USCS_Node* Candidate : Nodes)
+                if (Candidate && Candidate->GetChildNodes().Contains(Node))
+                {
+                    Entry->SetStringField(TEXT("Parent"), Candidate->GetVariableName().ToString());
+                    break;
+                }
+            if (const USceneComponent* Scene = Cast<USceneComponent>(Node->ComponentTemplate))
+            {
+                Entry->SetStringField(TEXT("Location"), Scene->GetRelativeLocation().ToString());
+                Entry->SetStringField(TEXT("Rotation"), Scene->GetRelativeRotation().ToString());
+                Entry->SetStringField(TEXT("Scale"), Scene->GetRelativeScale3D().ToString());
+                Entry->SetNumberField(TEXT("Mobility"), static_cast<int32>(Scene->Mobility));
+            }
+            if (const UChildActorComponent* Child = Cast<UChildActorComponent>(Node->ComponentTemplate))
+                Entry->SetStringField(TEXT("ChildClass"), GetPathNameSafe(Child->GetChildActorClass()));
+            Entries.Add(MakeShared<FJsonValueObject>(Entry));
+        }
+        Result->SetStringField(TEXT("Asset"), Blueprint->GetPathName());
+        Result->SetArrayField(TEXT("Components"), Entries);
+        Result->SetNumberField(TEXT("Total"), Nodes.Num());
+        Result->SetNumberField(TEXT("NextOffset"), Index < Nodes.Num() ? Index : -1);
+        Message = Serialise(Result);
+        return true;
+    }
+
     FString Revision(const UEdGraph* Graph)
     {
         FString Text = Graph->GetPathName();
@@ -181,6 +254,9 @@ namespace GitStatusBlueprintCommands
         }
 
         const FString GraphName = Field(Request, TEXT("Graph"));
+        if (Action == TEXT("BlueprintInspect") && GraphName == TEXT("@Components"))
+            return DescribeComponents(Blueprint, Request, Message);
+
         if (Action == TEXT("BlueprintInspect") && GraphName.IsEmpty())
         {
             auto Result = MakeShared<FJsonObject>();
@@ -323,6 +399,8 @@ namespace GitStatusBlueprintCommands
 
         const FString NodeType = Field(Request, TEXT("NodeType"));
         UFunction* Function = nullptr;
+        const FString Member = Field(Request, TEXT("FunctionName"));
+        const FName MemberName(*Member);
         if (Add)
         {
             if (NodeType == TEXT("CallFunction"))
@@ -340,9 +418,29 @@ namespace GitStatusBlueprintCommands
                     return false;
                 }
             }
+            else if (NodeType == TEXT("CustomEvent"))
+            {
+                if (!Blueprint->UbergraphPages.Contains(Graph) || !IsIdentifier(Member) ||
+                    HasMember(Blueprint, MemberName) || FBlueprintEditorUtils::FindCustomEventNode(Blueprint, MemberName))
+                {
+                    Message = TEXT("Custom events require an event graph and a new alphanumeric event name.");
+                    return false;
+                }
+            }
+            else if (NodeType == TEXT("VariableGet") || NodeType == TEXT("VariableSet"))
+            {
+                FProperty* Property = Blueprint->SkeletonGeneratedClass ?
+                    FindFProperty<FProperty>(Blueprint->SkeletonGeneratedClass, MemberName) : nullptr;
+                if (!Property || !Property->HasAnyPropertyFlags(CPF_BlueprintVisible) ||
+                    (NodeType == TEXT("VariableSet") && Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly)))
+                {
+                    Message = TEXT("Expected a visible Blueprint member, writable for VariableSet.");
+                    return false;
+                }
+            }
             else if (NodeType != TEXT("SpawnActor") && NodeType != TEXT("Branch"))
             {
-                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch.");
+                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet.");
                 return false;
             }
         }
@@ -429,6 +527,30 @@ namespace GitStatusBlueprintCommands
                 Creator.Finalize();
                 Created = NewNode;
             }
+            else if (NodeType == TEXT("CustomEvent"))
+            {
+                FGraphNodeCreator<UK2Node_CustomEvent> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->CustomFunctionName = MemberName;
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("VariableGet"))
+            {
+                FGraphNodeCreator<UK2Node_VariableGet> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->VariableReference.SetSelfMember(MemberName);
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("VariableSet"))
+            {
+                FGraphNodeCreator<UK2Node_VariableSet> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->VariableReference.SetSelfMember(MemberName);
+                Creator.Finalize();
+                Created = NewNode;
+            }
             else if (NodeType == TEXT("SpawnActor"))
             {
                 FGraphNodeCreator<UK2Node_SpawnActorFromClass> Creator(*Graph);
@@ -445,7 +567,10 @@ namespace GitStatusBlueprintCommands
             Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
             ResultNode = Created->NodeGuid;
         }
-        FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+        if (Add && NodeType == TEXT("CustomEvent"))
+            FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+        else
+            FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
         Graph->NotifyGraphChanged();
         auto Result = MakeShared<FJsonObject>();
         Result->SetStringField(TEXT("Revision"), Revision(Graph));
