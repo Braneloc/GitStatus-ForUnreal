@@ -17,6 +17,11 @@ public class GitStatusEditor : ModuleRules
             "Projects",
             "DirectoryWatcher",
             "UnrealEd",
+            "BlueprintGraph",
+            "KismetCompiler",
+            "Kismet",
+            "GraphEditor",
+            "MessageLog",
             "Json"
         });
     }
