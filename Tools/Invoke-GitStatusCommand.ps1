@@ -11,10 +11,14 @@ param(
     [string]$ProjectRoot,
 
     [Parameter(Mandatory = $true)]
-    [ValidateSet('SaveFile', 'SaveCurrentLevel', 'SaveAll', 'Shutdown', 'SaveAndShutdown')]
+    [ValidateSet('SaveFile', 'SaveCurrentLevel', 'SaveAll', 'Shutdown', 'SaveAndShutdown', 'BlueprintInspect', 'BlueprintAddNode', 'BlueprintConnect', 'BlueprintDisconnect', 'BlueprintSetDefault', 'BlueprintRemoveNode', 'BlueprintCompile', 'BlueprintSave')]
     [string]$Action,
 
     [string]$AssetPath = '',
+
+    [hashtable]$Arguments = @{},
+
+    [switch]$ConfirmEdit,
 
     [ValidateRange(5, 60)]
     [int]$TimeoutSeconds = 45
@@ -43,11 +47,19 @@ $CommandFile = Join-Path $CommandsDirectory "$RequestIdentifier.json"
 $TemporaryFile = Join-Path $CommandsDirectory "$RequestIdentifier.tmp"
 $ResultFile = Join-Path $ResultsDirectory "$RequestIdentifier.json"
 
-$Request = @{
+$RequestData = @{
     Action = $Action
     AssetPath = $AssetPath
     CreatedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-} | ConvertTo-Json -Compress
+    Confirmed = [bool]$ConfirmEdit
+}
+foreach ($Key in $Arguments.Keys) {
+    if ($Key -notin @('Graph','Revision','Node','Pin','OtherNode','OtherPin','NodeType','FunctionClass','FunctionName','Value','ObjectPath','X','Y','Offset')) {
+        throw "Unsupported Blueprint argument '$Key'."
+    }
+    $RequestData[$Key] = $Arguments[$Key]
+}
+$Request = $RequestData | ConvertTo-Json -Compress -Depth 8
 
 # Atomic rename prevents Unreal from reading a partially written command.
 [IO.File]::WriteAllText($TemporaryFile, $Request, (New-Object Text.UTF8Encoding($false)))
