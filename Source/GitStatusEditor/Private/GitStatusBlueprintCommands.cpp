@@ -25,7 +25,6 @@
 
 namespace GitStatusBlueprintCommands
 {
-    using JsonObject = TSharedPtr<FJsonObject>;
     using JsonArray = TArray<TSharedPtr<FJsonValue>>;
 
     FString Field(const FJsonObject& Request, const TCHAR* Name)
@@ -147,7 +146,7 @@ namespace GitStatusBlueprintCommands
 
     bool Compile(UBlueprint* Blueprint, FString& Message)
     {
-        FCompilerResultsLog Log;
+        FCompilerResultsLog Log(false);
         FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Log);
         auto Result = MakeShared<FJsonObject>();
         Result->SetNumberField(TEXT("Errors"), Log.NumErrors);
