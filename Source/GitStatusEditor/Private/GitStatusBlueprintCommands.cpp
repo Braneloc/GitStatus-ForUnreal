@@ -1,0 +1,458 @@
+#include "GitStatusBlueprintCommands.h"
+
+#include "Dom/JsonObject.h"
+#include "EdGraph/EdGraph.h"
+#include "EdGraph/EdGraphNode.h"
+#include "EdGraph/EdGraphPin.h"
+#include "EdGraphSchema_K2.h"
+#include "Editor.h"
+#include "Engine/Blueprint.h"
+#include "FileHelpers.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_IfThenElse.h"
+#include "K2Node_SpawnActorFromClass.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/CompilerResultsLog.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Logging/TokenizedMessage.h"
+#include "Misc/PackageName.h"
+#include "Misc/SecureHash.h"
+#include "ScopedTransaction.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
+
+namespace GitStatusBlueprintCommands
+{
+    using JsonObject = TSharedPtr<FJsonObject>;
+    using JsonArray = TArray<TSharedPtr<FJsonValue>>;
+
+    FString Field(const FJsonObject& Request, const TCHAR* Name)
+    {
+        FString Value;
+        Request.TryGetStringField(Name, Value);
+        return Value;
+    }
+
+    FString Serialise(const TSharedRef<FJsonObject>& Object)
+    {
+        FString Text;
+        const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
+        FJsonSerializer::Serialize(Object, Writer);
+        return Text;
+    }
+
+    UBlueprint* LoadBlueprint(const FString& Path)
+    {
+        const FString Package = FPackageName::ObjectPathToPackageName(Path);
+        if (!Path.StartsWith(TEXT("/Game/")) || Path.Contains(TEXT(":")) ||
+            !FPackageName::IsValidLongPackageName(Package) || !FPackageName::DoesPackageExist(Package))
+        {
+            return nullptr;
+        }
+        const FString ObjectPath = Path.Contains(TEXT(".")) ? Path :
+            Package + TEXT(".") + FPackageName::GetShortName(Package);
+        return LoadObject<UBlueprint>(nullptr, *ObjectPath);
+    }
+
+    UEdGraph* FindGraph(UBlueprint* Blueprint, const FString& Name)
+    {
+        TArray<UEdGraph*> Graphs;
+        Blueprint->GetAllGraphs(Graphs);
+        UEdGraph* Match = nullptr;
+        for (UEdGraph* Graph : Graphs)
+        {
+            if (Graph && (Graph->GetName() == Name || Graph->GetPathName() == Name))
+            {
+                if (Match)
+                    return nullptr;
+                Match = Graph;
+            }
+        }
+        return Match;
+    }
+
+    UEdGraphNode* FindNode(UEdGraph* Graph, const FString& Identifier)
+    {
+        FGuid Guid;
+        if (!FGuid::Parse(Identifier, Guid))
+            return nullptr;
+        for (UEdGraphNode* Node : Graph->Nodes)
+            if (Node && Node->NodeGuid == Guid)
+                return Node;
+        return nullptr;
+    }
+
+    UEdGraphPin* FindPin(UEdGraphNode* Node, const FString& Identifier)
+    {
+        FGuid Guid;
+        if (!Node || !FGuid::Parse(Identifier, Guid))
+            return nullptr;
+        for (UEdGraphPin* Pin : Node->Pins)
+            if (Pin && Pin->PinId == Guid)
+                return Pin;
+        return nullptr;
+    }
+
+    TSharedRef<FJsonObject> DescribeNode(const UEdGraphNode* Node)
+    {
+        auto Object = MakeShared<FJsonObject>();
+        Object->SetStringField(TEXT("Node"), Node->NodeGuid.ToString());
+        Object->SetStringField(TEXT("Name"), Node->GetName());
+        Object->SetStringField(TEXT("Class"), Node->GetClass()->GetName());
+        Object->SetStringField(TEXT("Title"), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+        Object->SetNumberField(TEXT("X"), Node->NodePosX);
+        Object->SetNumberField(TEXT("Y"), Node->NodePosY);
+        if (const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(Node))
+            Object->SetStringField(TEXT("Function"), Call->FunctionReference.GetMemberName().ToString());
+        JsonArray Pins;
+        for (const UEdGraphPin* Pin : Node->Pins)
+        {
+            if (!Pin)
+                continue;
+            auto Entry = MakeShared<FJsonObject>();
+            Entry->SetStringField(TEXT("Pin"), Pin->PinId.ToString());
+            Entry->SetStringField(TEXT("Name"), Pin->PinName.ToString());
+            Entry->SetStringField(TEXT("Direction"), Pin->Direction == EGPD_Output ? TEXT("Output") : TEXT("Input"));
+            Entry->SetStringField(TEXT("Type"), Pin->PinType.PinCategory.ToString());
+            Entry->SetStringField(TEXT("Default"), Pin->DefaultValue);
+            Entry->SetStringField(TEXT("Object"), GetPathNameSafe(Pin->DefaultObject));
+            Entry->SetBoolField(TEXT("Orphaned"), Pin->bOrphanedPin);
+            JsonArray Links;
+            for (const UEdGraphPin* Other : Pin->LinkedTo)
+            {
+                if (!Other || !Other->GetOwningNode())
+                    continue;
+                auto Link = MakeShared<FJsonObject>();
+                Link->SetStringField(TEXT("Node"), Other->GetOwningNode()->NodeGuid.ToString());
+                Link->SetStringField(TEXT("Pin"), Other->PinId.ToString());
+                Links.Add(MakeShared<FJsonValueObject>(Link));
+            }
+            Entry->SetArrayField(TEXT("Links"), Links);
+            Pins.Add(MakeShared<FJsonValueObject>(Entry));
+        }
+        Object->SetArrayField(TEXT("Pins"), Pins);
+        return Object;
+    }
+
+    FString Revision(const UEdGraph* Graph)
+    {
+        FString Text = Graph->GetPathName();
+        for (const UEdGraphNode* Node : Graph->Nodes)
+            if (Node)
+                Text += Serialise(DescribeNode(Node));
+        return FMD5::HashAnsiString(*Text);
+    }
+
+    bool Compile(UBlueprint* Blueprint, FString& Message)
+    {
+        FCompilerResultsLog Log;
+        FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Log);
+        auto Result = MakeShared<FJsonObject>();
+        Result->SetNumberField(TEXT("Errors"), Log.NumErrors);
+        Result->SetNumberField(TEXT("Warnings"), Log.NumWarnings);
+        JsonArray Messages;
+        for (const auto& Item : Log.Messages)
+        {
+            if (Messages.Num() >= 25)
+                break;
+            auto Entry = MakeShared<FJsonObject>();
+            Entry->SetNumberField(TEXT("Severity"), static_cast<int32>(Item->GetSeverity()));
+            Entry->SetStringField(TEXT("Text"), Item->ToText().ToString().Left(400));
+            Messages.Add(MakeShared<FJsonValueObject>(Entry));
+        }
+        Result->SetArrayField(TEXT("Messages"), Messages);
+        Message = Serialise(Result);
+        return Log.NumErrors == 0 && (Blueprint->Status == BS_UpToDate || Blueprint->Status == BS_UpToDateWithWarnings);
+    }
+
+    bool Execute(const FString& Action, const FString& AssetPath, const FJsonObject& Request, FString& Message)
+    {
+        if (!GEditor || GEditor->PlayWorld)
+        {
+            Message = TEXT("Blueprint commands require an editor outside Play mode.");
+            return false;
+        }
+        UBlueprint* Blueprint = LoadBlueprint(AssetPath);
+        if (!Blueprint)
+        {
+            Message = TEXT("Expected an existing Blueprint in /Game.");
+            return false;
+        }
+
+        const FString GraphName = Field(Request, TEXT("Graph"));
+        if (Action == TEXT("BlueprintInspect") && GraphName.IsEmpty())
+        {
+            auto Result = MakeShared<FJsonObject>();
+            Result->SetStringField(TEXT("Asset"), Blueprint->GetPathName());
+            Result->SetNumberField(TEXT("Status"), static_cast<int32>(Blueprint->Status));
+            Result->SetBoolField(TEXT("Dirty"), Blueprint->GetOutermost()->IsDirty());
+            JsonArray Entries;
+            TArray<UEdGraph*> Graphs;
+            Blueprint->GetAllGraphs(Graphs);
+            for (UEdGraph* Graph : Graphs)
+            {
+                if (!Graph)
+                    continue;
+                auto Entry = MakeShared<FJsonObject>();
+                Entry->SetStringField(TEXT("Graph"), Graph->GetPathName());
+                Entry->SetNumberField(TEXT("Nodes"), Graph->Nodes.Num());
+                Entries.Add(MakeShared<FJsonValueObject>(Entry));
+            }
+            Result->SetArrayField(TEXT("Graphs"), Entries);
+            Message = Serialise(Result);
+            return true;
+        }
+
+        if (Action != TEXT("BlueprintInspect"))
+        {
+            bool Confirmed = false;
+            if (!Request.TryGetBoolField(TEXT("Confirmed"), Confirmed) || !Confirmed)
+            {
+                Message = TEXT("Confirmed=true is required for edits, compilation and saving.");
+                return false;
+            }
+        }
+        if (Action == TEXT("BlueprintCompile"))
+            return Compile(Blueprint, Message);
+        if (Action == TEXT("BlueprintSave"))
+        {
+            if (Blueprint->Status != BS_UpToDate && Blueprint->Status != BS_UpToDateWithWarnings)
+            {
+                Message = TEXT("Compile successfully before saving.");
+                return false;
+            }
+            TArray<UPackage*> Packages{Blueprint->GetOutermost()};
+            const bool Saved = UEditorLoadingAndSavingUtils::SavePackages(Packages, true)
+                && !Blueprint->GetOutermost()->IsDirty();
+            Message = Saved ? TEXT("Blueprint saved.") : TEXT("Blueprint save failed.");
+            return Saved;
+        }
+
+        UEdGraph* Graph = FindGraph(Blueprint, GraphName);
+        const UEdGraphSchema_K2* Schema = Graph ? Cast<UEdGraphSchema_K2>(Graph->GetSchema()) : nullptr;
+        if (!Schema)
+        {
+            Message = TEXT("Expected an unambiguous K2 Blueprint graph.");
+            return false;
+        }
+        const FString CurrentRevision = Revision(Graph);
+        if (Action == TEXT("BlueprintInspect"))
+        {
+            double RequestedOffset = 0;
+            Request.TryGetNumberField(TEXT("Offset"), RequestedOffset);
+            const int32 Offset = static_cast<int32>(FMath::Clamp(RequestedOffset, 0.0, static_cast<double>(Graph->Nodes.Num())));
+            auto Result = MakeShared<FJsonObject>();
+            Result->SetStringField(TEXT("Graph"), Graph->GetPathName());
+            Result->SetStringField(TEXT("Revision"), CurrentRevision);
+            Result->SetNumberField(TEXT("Total"), Graph->Nodes.Num());
+            JsonArray Nodes;
+            int32 Index = Offset;
+            int32 Characters = 0;
+            for (; Index < Graph->Nodes.Num() && Nodes.Num() < 5; ++Index)
+            {
+                if (!Graph->Nodes[Index])
+                    continue;
+                auto Node = DescribeNode(Graph->Nodes[Index]);
+                Characters += Serialise(Node).Len();
+                if (Characters > 8500 && !Nodes.IsEmpty())
+                    break;
+                Nodes.Add(MakeShared<FJsonValueObject>(Node));
+            }
+            Result->SetArrayField(TEXT("Nodes"), Nodes);
+            Result->SetNumberField(TEXT("NextOffset"), Index < Graph->Nodes.Num() ? Index : -1);
+            Message = Serialise(Result);
+            return true;
+        }
+        if (Field(Request, TEXT("Revision")) != CurrentRevision)
+        {
+            Message = TEXT("Graph has changed or Revision is missing; inspect again before editing.");
+            return false;
+        }
+
+        UEdGraphNode* Node = FindNode(Graph, Field(Request, TEXT("Node")));
+        UEdGraphPin* Pin = FindPin(Node, Field(Request, TEXT("Pin")));
+        UEdGraphNode* OtherNode = FindNode(Graph, Field(Request, TEXT("OtherNode")));
+        UEdGraphPin* OtherPin = FindPin(OtherNode, Field(Request, TEXT("OtherPin")));
+        const bool Connect = Action == TEXT("BlueprintConnect");
+        const bool Disconnect = Action == TEXT("BlueprintDisconnect");
+        const bool SetDefault = Action == TEXT("BlueprintSetDefault");
+        const bool Remove = Action == TEXT("BlueprintRemoveNode");
+        const bool Add = Action == TEXT("BlueprintAddNode");
+
+        if (Connect || Disconnect)
+        {
+            if (!Pin || !OtherPin || Pin == OtherPin || Pin->Direction == OtherPin->Direction ||
+                Pin->bOrphanedPin || OtherPin->bOrphanedPin)
+            {
+                Message = TEXT("Select two valid opposing pins in the same graph.");
+                return false;
+            }
+            if (Connect && Pin->LinkedTo.Contains(OtherPin))
+            {
+                Message = TEXT("Pins are already connected.");
+                return true;
+            }
+            if (Disconnect && !Pin->LinkedTo.Contains(OtherPin))
+            {
+                Message = TEXT("Pins are not connected.");
+                return false;
+            }
+            if (Connect && Schema->CanCreateConnection(Pin, OtherPin).Response != CONNECT_RESPONSE_MAKE)
+            {
+                Message = TEXT("Connection refused by schema, or it would replace another link or require conversion. Disconnect explicitly first.");
+                return false;
+            }
+        }
+        else if (SetDefault && (!Pin || Pin->Direction != EGPD_Input || !Pin->LinkedTo.IsEmpty() ||
+            Pin->bOrphanedPin || Pin->bDefaultValueIsReadOnly || Pin->bDefaultValueIsIgnored))
+        {
+            Message = TEXT("Select an unconnected editable input pin.");
+            return false;
+        }
+        else if (Remove && (!Node || !Node->CanUserDeleteNode()))
+        {
+            Message = TEXT("Node is missing or not user-deletable.");
+            return false;
+        }
+        else if (!Connect && !Disconnect && !SetDefault && !Remove && !Add)
+        {
+            Message = TEXT("Unknown Blueprint action.");
+            return false;
+        }
+
+        const FString NodeType = Field(Request, TEXT("NodeType"));
+        UFunction* Function = nullptr;
+        if (Add)
+        {
+            if (NodeType == TEXT("CallFunction"))
+            {
+                const FString ClassPath = Field(Request, TEXT("FunctionClass"));
+                if (ClassPath.StartsWith(TEXT("/Script/")) || ClassPath.StartsWith(TEXT("/Game/")))
+                {
+                    UClass* Class = LoadObject<UClass>(nullptr, *ClassPath);
+                    if (Class)
+                        Function = Class->FindFunctionByName(FName(*Field(Request, TEXT("FunctionName"))));
+                }
+                if (!Function || !Function->HasAnyFunctionFlags(FUNC_BlueprintCallable | FUNC_BlueprintPure))
+                {
+                    Message = TEXT("Expected a Blueprint-callable function on a native or project class.");
+                    return false;
+                }
+            }
+            else if (NodeType != TEXT("SpawnActor") && NodeType != TEXT("Branch"))
+            {
+                Message = TEXT("Supported node types: CallFunction, SpawnActor, Branch.");
+                return false;
+            }
+        }
+
+        UObject* DefaultObject = nullptr;
+        const FString ObjectPath = Field(Request, TEXT("ObjectPath"));
+        FString DefaultValue;
+        if (SetDefault)
+        {
+            if (!ObjectPath.IsEmpty())
+            {
+                if (!(ObjectPath.StartsWith(TEXT("/Game/")) || ObjectPath.StartsWith(TEXT("/Script/")) ||
+                      ObjectPath.StartsWith(TEXT("/Engine/"))))
+                {
+                    Message = TEXT("Invalid object path.");
+                    return false;
+                }
+                DefaultObject = LoadObject<UObject>(nullptr, *ObjectPath);
+                if (!DefaultObject)
+                {
+                    Message = TEXT("Default object could not be loaded.");
+                    return false;
+                }
+            }
+            else if (!Request.TryGetStringField(TEXT("Value"), DefaultValue))
+            {
+                Message = TEXT("Supply ObjectPath or Value.");
+                return false;
+            }
+        }
+
+        FScopedTransaction Transaction(FText::FromString(TEXT("GitStatus Blueprint edit")));
+        Blueprint->Modify();
+        Graph->Modify();
+        // Record every node before invoking the schema, which can reconstruct connected pins.
+        for (UEdGraphNode* Existing : Graph->Nodes)
+            if (Existing)
+                Existing->Modify();
+        FGuid ResultNode;
+        if (Connect)
+        {
+            if (!Schema->TryCreateConnection(Pin, OtherPin))
+            {
+                Transaction.Cancel();
+                Message = TEXT("Schema rejected the connection.");
+                return false;
+            }
+        }
+        else if (Disconnect)
+            Schema->BreakSinglePinLink(Pin, OtherPin);
+        else if (SetDefault)
+        {
+            const FGuid PinIdentifier = Pin->PinId;
+            const FName PinName = Pin->PinName;
+            const FGuid NodeIdentifier = Node->NodeGuid;
+            if (DefaultObject)
+                Schema->TrySetDefaultObject(*Pin, DefaultObject);
+            else
+                Schema->TrySetDefaultValue(*Pin, DefaultValue);
+            // Class pin changes can reconstruct the node and its pins.
+            Node = FindNode(Graph, NodeIdentifier.ToString());
+            Pin = FindPin(Node, PinIdentifier.ToString());
+            if (!Pin && Node)
+                Pin = Node->FindPin(PinName, EGPD_Input);
+            if (!Pin || (DefaultObject ? Pin->DefaultObject != DefaultObject : Pin->DefaultValue != DefaultValue))
+            {
+                Message = TEXT("Default was rejected or normalised by schema. Inspect the graph; undo if necessary.");
+                return false;
+            }
+        }
+        else if (Remove)
+            FBlueprintEditorUtils::RemoveNode(Blueprint, Node, true);
+        else if (Add)
+        {
+            double X = 0, Y = 0;
+            Request.TryGetNumberField(TEXT("X"), X);
+            Request.TryGetNumberField(TEXT("Y"), Y);
+            UEdGraphNode* Created = nullptr;
+            if (NodeType == TEXT("CallFunction"))
+            {
+                FGraphNodeCreator<UK2Node_CallFunction> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->SetFromFunction(Function);
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("SpawnActor"))
+            {
+                FGraphNodeCreator<UK2Node_SpawnActorFromClass> Creator(*Graph);
+                Created = Creator.CreateNode();
+                Creator.Finalize();
+            }
+            else
+            {
+                FGraphNodeCreator<UK2Node_IfThenElse> Creator(*Graph);
+                Created = Creator.CreateNode();
+                Creator.Finalize();
+            }
+            Created->NodePosX = static_cast<int32>(FMath::Clamp(X, -100000.0, 100000.0));
+            Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
+            ResultNode = Created->NodeGuid;
+        }
+        FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+        Graph->NotifyGraphChanged();
+        auto Result = MakeShared<FJsonObject>();
+        Result->SetStringField(TEXT("Revision"), Revision(Graph));
+        Result->SetStringField(TEXT("Node"), ResultNode.IsValid() ? ResultNode.ToString() : TEXT(""));
+        Result->SetBoolField(TEXT("Saved"), false);
+        Message = Serialise(Result);
+        return true;
+    }
+}
