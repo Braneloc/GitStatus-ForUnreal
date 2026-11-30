@@ -355,12 +355,21 @@ namespace GitStatusBlueprintCommands
             Pivot->AddChildNode(Child, false);
             Scene->SetRelativeLocation(Previous - Position);
             // All descendants of the moving leaf must be movable as well.
-            for (USCS_Node* Descendant : Child->GetAllNodes())
-                if (USceneComponent* Component = Descendant ? Cast<USceneComponent>(Descendant->ComponentTemplate) : nullptr)
+            TArray<USCS_Node*> Descendants{Child};
+            for (int32 Index = 0; Index < Descendants.Num(); ++Index)
+            {
+                USCS_Node* Descendant = Descendants[Index];
+                if (!Descendant)
+                    continue;
+                if (USceneComponent* Component = Cast<USceneComponent>(Descendant->ComponentTemplate))
                 {
                     Component->Modify();
                     Component->SetMobility(EComponentMobility::Movable);
                 }
+                for (USCS_Node* Nested : Descendant->GetChildNodes())
+                    if (Nested)
+                        Descendants.AddUnique(Nested);
+            }
         }
         FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
         auto Result = MakeShared<FJsonObject>();
