@@ -163,6 +163,30 @@ namespace GitStatusBlueprintCommands
              Blueprint->SkeletonGeneratedClass->FindFunctionByName(Name));
     }
 
+    FString ComponentRevision(USimpleConstructionScript* Script)
+    {
+        FString State;
+        for (USCS_Node* Node : Script->GetAllNodes())
+        {
+            if (!Node || !Node->ComponentTemplate)
+                continue;
+            State += Node->GetVariableName().ToString() + TEXT("|") +
+                Node->ComponentTemplate->GetClass()->GetPathName() + TEXT("|") +
+                Node->AttachToName.ToString() + TEXT("|");
+            if (const USceneComponent* Scene = Cast<USceneComponent>(Node->ComponentTemplate))
+                State += Scene->GetRelativeTransform().ToString() +
+                    FString::Printf(TEXT("|%d|%d%d%d"), static_cast<int32>(Scene->Mobility),
+                        Scene->IsUsingAbsoluteLocation(), Scene->IsUsingAbsoluteRotation(), Scene->IsUsingAbsoluteScale());
+            if (const UChildActorComponent* Child = Cast<UChildActorComponent>(Node->ComponentTemplate))
+                State += GetPathNameSafe(Child->GetChildActorClass());
+            for (USCS_Node* Child : Node->GetChildNodes())
+                if (Child)
+                    State += TEXT("|") + Child->GetVariableName().ToString();
+            State += TEXT("\n");
+        }
+        return FMD5::HashAnsiString(*State);
+    }
+
     bool DescribeComponents(UBlueprint* Blueprint, const FJsonObject& Request, FString& Message)
     {
         USimpleConstructionScript* Script = Blueprint->SimpleConstructionScript;
@@ -205,8 +229,114 @@ namespace GitStatusBlueprintCommands
         }
         Result->SetStringField(TEXT("Asset"), Blueprint->GetPathName());
         Result->SetArrayField(TEXT("Components"), Entries);
+        Result->SetStringField(TEXT("Revision"), ComponentRevision(Script));
         Result->SetNumberField(TEXT("Total"), Nodes.Num());
         Result->SetNumberField(TEXT("NextOffset"), Index < Nodes.Num() ? Index : -1);
+        Message = Serialise(Result);
+        return true;
+    }
+
+    bool AddScenePivot(UBlueprint* Blueprint, const FJsonObject& Request, FString& Message)
+    {
+        USimpleConstructionScript* Script = Blueprint->SimpleConstructionScript;
+        const FString Name = Field(Request, TEXT("FunctionName"));
+        const FName MemberName(*Name);
+        if (!Script || !IsIdentifier(Name) || HasMember(Blueprint, MemberName) ||
+            Field(Request, TEXT("Revision")) != ComponentRevision(Script))
+        {
+            Message = TEXT("Inspect @Components first; a new pivot name and matching component revision are required.");
+            return false;
+        }
+        USCS_Node* Parent = nullptr;
+        const FName ParentName(*Field(Request, TEXT("ObjectPath")));
+        for (USCS_Node* Node : Script->GetAllNodes())
+            if (Node)
+            {
+                if (Node->GetVariableName() == MemberName)
+                {
+                    Message = TEXT("Pivot name already exists.");
+                    return false;
+                }
+                if (Node->GetVariableName() == ParentName)
+                    Parent = Node;
+            }
+        if (!Parent || !Cast<USceneComponent>(Parent->ComponentTemplate))
+        {
+            Message = TEXT("ObjectPath must name a local scene parent component.");
+            return false;
+        }
+        double X, Y, Z;
+        if (!Request.TryGetNumberField(TEXT("X"), X) || !Request.TryGetNumberField(TEXT("Y"), Y) ||
+            !Request.TryGetNumberField(TEXT("Offset"), Z) || !FMath::IsFinite(X) || !FMath::IsFinite(Y) ||
+            !FMath::IsFinite(Z) || FMath::Abs(X) > 100000 || FMath::Abs(Y) > 100000 || FMath::Abs(Z) > 100000)
+        {
+            Message = TEXT("Provide finite parent-local pivot coordinates X, Y and Offset (Z), in centimetres.");
+            return false;
+        }
+        TArray<FString> Names;
+        Field(Request, TEXT("Value")).ParseIntoArray(Names, TEXT(","), true);
+        TArray<USCS_Node*> Children;
+        for (const FString& ChildName : Names)
+        {
+            USCS_Node* Match = nullptr;
+            for (USCS_Node* Child : Parent->GetChildNodes())
+                if (Child && Child->GetVariableName() == FName(*ChildName.TrimStartAndEnd()))
+                    Match = Child;
+            const USceneComponent* Scene = Match ? Cast<USceneComponent>(Match->ComponentTemplate) : nullptr;
+            if (!Scene || !Match->AttachToName.IsNone() || Scene->IsUsingAbsoluteLocation() ||
+                Scene->IsUsingAbsoluteRotation() || Scene->IsUsingAbsoluteScale() || Children.Contains(Match))
+            {
+                Message = TEXT("Each selected child must be a distinct direct scene child without sockets or absolute transforms: ") + ChildName;
+                return false;
+            }
+            Children.Add(Match);
+        }
+        if (Children.IsEmpty() || Children.Num() > 128)
+        {
+            Message = TEXT("Select between 1 and 128 direct children in Value.");
+            return false;
+        }
+        FScopedTransaction Transaction(FText::FromString(TEXT("GitStatus create movable pivot")));
+        Blueprint->Modify();
+        Script->Modify();
+        Parent->Modify();
+        USCS_Node* Pivot = Script->CreateNode(USceneComponent::StaticClass(), MemberName);
+        if (!Pivot)
+        {
+            Transaction.Cancel();
+            Message = TEXT("Could not create pivot.");
+            return false;
+        }
+        Pivot->Modify();
+        USceneComponent* PivotTemplate = CastChecked<USceneComponent>(Pivot->ComponentTemplate);
+        PivotTemplate->Modify();
+        const FVector Position(X, Y, Z);
+        PivotTemplate->SetRelativeLocation(Position);
+        PivotTemplate->SetMobility(EComponentMobility::Movable);
+        Parent->AddChildNode(Pivot, true);
+        for (USCS_Node* Child : Children)
+        {
+            Child->Modify();
+            USceneComponent* Scene = CastChecked<USceneComponent>(Child->ComponentTemplate);
+            Scene->Modify();
+            const FVector Previous = Scene->GetRelativeLocation();
+            Parent->RemoveChildNode(Child, false);
+            Pivot->AddChildNode(Child, false);
+            Scene->SetRelativeLocation(Previous - Position);
+            // All descendants of the moving leaf must be movable as well.
+            for (USCS_Node* Descendant : Child->GetAllNodes())
+                if (USceneComponent* Component = Descendant ? Cast<USceneComponent>(Descendant->ComponentTemplate) : nullptr)
+                {
+                    Component->Modify();
+                    Component->SetMobility(EComponentMobility::Movable);
+                }
+        }
+        FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+        auto Result = MakeShared<FJsonObject>();
+        Result->SetStringField(TEXT("Pivot"), Pivot->GetVariableName().ToString());
+        Result->SetNumberField(TEXT("Reparented"), Children.Num());
+        Result->SetStringField(TEXT("Revision"), ComponentRevision(Script));
+        Result->SetBoolField(TEXT("Saved"), false);
         Message = Serialise(Result);
         return true;
     }
@@ -292,6 +422,10 @@ namespace GitStatusBlueprintCommands
                 return false;
             }
         }
+        if (Action == TEXT("BlueprintAddNode") && GraphName == TEXT("@Components") &&
+            Field(Request, TEXT("NodeType")) == TEXT("ScenePivot"))
+            return AddScenePivot(Blueprint, Request, Message);
+
         if (Action == TEXT("BlueprintCompile"))
             return Compile(Blueprint, Message);
         if (Action == TEXT("BlueprintSave"))
@@ -347,6 +481,35 @@ namespace GitStatusBlueprintCommands
         {
             Message = TEXT("Graph has changed or Revision is missing; inspect again before editing.");
             return false;
+        }
+
+        if (Action == TEXT("BlueprintAddNode") && Field(Request, TEXT("NodeType")) == TEXT("MemberBoolean"))
+        {
+            const FString Name = Field(Request, TEXT("FunctionName"));
+            const FName MemberName(*Name);
+            const FString Default = Field(Request, TEXT("Value"));
+            if (!IsIdentifier(Name) || HasMember(Blueprint, MemberName) ||
+                (Default != TEXT("true") && Default != TEXT("false")))
+            {
+                Message = TEXT("Supply a new alphanumeric member name and true or false.");
+                return false;
+            }
+            FScopedTransaction Transaction(FText::FromString(TEXT("GitStatus add Blueprint boolean")));
+            Blueprint->Modify();
+            FEdGraphPinType Type;
+            Type.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+            if (!FBlueprintEditorUtils::AddMemberVariable(Blueprint, MemberName, Type, Default))
+            {
+                Transaction.Cancel();
+                Message = TEXT("Blueprint editor refused the member.");
+                return false;
+            }
+            auto Result = MakeShared<FJsonObject>();
+            Result->SetStringField(TEXT("Revision"), Revision(Graph));
+            Result->SetStringField(TEXT("Member"), Name);
+            Result->SetBoolField(TEXT("Saved"), false);
+            Message = Serialise(Result);
+            return true;
         }
 
         UEdGraphNode* Node = FindNode(Graph, Field(Request, TEXT("Node")));
@@ -557,8 +720,12 @@ namespace GitStatusBlueprintCommands
                 FTTFloatTrack Track;
                 Track.SetTrackName(FName(TEXT("Progress")), Template);
                 Track.CurveFloat = NewObject<UCurveFloat>(Template, NAME_None, RF_Transactional);
-                Track.CurveFloat->FloatCurve.AddKey(0.0f, 0.0f);
-                Track.CurveFloat->FloatCurve.AddKey(static_cast<float>(Duration), 1.0f);
+                const FKeyHandle StartKey = Track.CurveFloat->FloatCurve.AddKey(0.0f, 0.0f);
+                const FKeyHandle EndKey = Track.CurveFloat->FloatCurve.AddKey(static_cast<float>(Duration), 1.0f);
+                Track.CurveFloat->FloatCurve.SetKeyInterpMode(StartKey, RCIM_Cubic);
+                Track.CurveFloat->FloatCurve.SetKeyInterpMode(EndKey, RCIM_Cubic);
+                Track.CurveFloat->FloatCurve.SetKeyTangentMode(StartKey, RCTM_User);
+                Track.CurveFloat->FloatCurve.SetKeyTangentMode(EndKey, RCTM_User);
                 Template->FloatTracks.Add(Track);
                 FGraphNodeCreator<UK2Node_Timeline> Creator(*Graph);
                 auto NewNode = Creator.CreateNode();
