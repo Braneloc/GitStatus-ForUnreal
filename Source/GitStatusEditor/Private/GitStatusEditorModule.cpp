@@ -1,7 +1,9 @@
 #include "GitStatusEditorModule.h"
 #include "GitStatusEditorCommands.h"
 
+#include "Async/Async.h"
 #include "Brushes/SlateImageBrush.h"
+#include "Widgets/Input/SButton.h"
 #include "DirectoryWatcherModule.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformTime.h"
@@ -115,6 +117,11 @@ void FGitStatusEditorModule::ShutdownModule()
 {
     FTSTicker::GetCoreTicker().RemoveTicker(RefreshTickerHandle);
     StopWatchers();
+    // Keep the module loaded until its background Git operation has finished.
+    if (FetchResult.IsValid())
+    {
+        FetchResult.Wait();
+    }
     if (ApplicationActivationHandle.IsValid() && FSlateApplication::IsInitialized())
     {
         FSlateApplication::Get().OnApplicationActivationStateChanged().Remove(ApplicationActivationHandle);
@@ -270,10 +277,38 @@ void FGitStatusEditorModule::OnApplicationActivationChanged(const bool bIsActive
     }
 }
 
+void FGitStatusEditorModule::FetchOrigin()
+{
+    if (!bAvailable || FetchResult.IsValid())
+    {
+        return;
+    }
+
+    bFetchFailed = false;
+    FetchDetails = TEXT("Fetching origin...");
+    const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+    FetchResult = Async(EAsyncExecution::Thread, [Directory]()
+    {
+        FString Output;
+        FString Error;
+        const bool bSucceeded = GitStatus::RunGit(Directory,
+            TEXT("-c credential.interactive=false fetch --no-recurse-submodules origin"), Output, &Error);
+        return TPair<bool, FString>(bSucceeded, bSucceeded ? MoveTemp(Output) : MoveTemp(Error));
+    });
+}
+
 bool FGitStatusEditorModule::Tick(float DeltaSeconds)
 {
     // Process local Codex save/shutdown requests on Unreal's editor thread.
     GitStatusCommands::Poll();
+    if (FetchResult.IsValid() && FetchResult.IsReady())
+    {
+        const TPair<bool, FString> Result = FetchResult.Get();
+        FetchResult = TFuture<TPair<bool, FString>>();
+        bFetchFailed = !Result.Key;
+        FetchDetails = Result.Key ? FString(TEXT("Fetch Origin completed.")) : FString(TEXT("Fetch Origin failed: ")) + Result.Value;
+        QueueRefresh(0.0);
+    }
     if (bDirectoryChangePending.exchange(false))
     {
         QueueRefresh(GitStatus::DebounceSeconds);
@@ -384,8 +419,8 @@ void FGitStatusEditorModule::RefreshStatus()
         *Repository, *Lines[0], *ChangeSummary);
 
     // Compare HEAD with the shared integration branch WITHOUT changing its
-    // upstream or contacting the network. The next 15-second tick notices
-    // updated origin/* references after GitHub Desktop / SourceTree fetches.
+    // upstream or contacting the network. The toolbar fetch and local file
+    // watchers refresh the cached origin/* references.
     //
     // Teams using Development get that branch preferentially. Other projects
     // fall back to origin/HEAD, i.e. their configured remote default branch.
@@ -444,8 +479,10 @@ FText FGitStatusEditorModule::GetToolbarLabel() const
         return LOCTEXT("UnavailableLabel", "Git: unavailable");
     }
 
+    const FString Status = FetchResult.IsValid() ? FString(TEXT("Fetching origin..."))
+        : bFetchFailed ? FString(TEXT("Fetch failed; click to retry")) : GetStatus();
     return FText::FromString(FString::Printf(TEXT("%s / %s  (%s)"),
-        *Repository, *Branch, *GetStatus()));
+        *Repository, *Branch, *Status));
 }
 
 FText FGitStatusEditorModule::GetComparisonLabel() const
@@ -468,7 +505,7 @@ FSlateColor FGitStatusEditorModule::GetComparisonColor() const
 
 FSlateColor FGitStatusEditorModule::GetStatusColor() const
 {
-    if (!bAvailable)
+    if (!bAvailable || bFetchFailed)
     {
         return FSlateColor(FLinearColor(0.90f, 0.32f, 0.32f));
     }
@@ -480,9 +517,9 @@ FSlateColor FGitStatusEditorModule::GetStatusColor() const
 FText FGitStatusEditorModule::GetToolbarTooltip() const
 {
     return FText::FromString(FString::Printf(
-        TEXT("Unreal project: %s\n%s\n%s\n"
-             "Read-only Git status: no automatic fetch, merge, push or file modifications."),
-        *FPaths::ProjectDir(), *Details, *ComparisonDetails));
+        TEXT("Unreal project: %s\n%s\n%s\n%s\n"
+             "Click to fetch Origin and refresh. No pull, merge, push or working-tree changes."),
+        *FPaths::ProjectDir(), *Details, *ComparisonDetails, *FetchDetails));
 }
 
 void FGitStatusEditorModule::RegisterMenus()
@@ -500,6 +537,12 @@ void FGitStatusEditorModule::RegisterMenus()
 
     Section.AddEntry(FToolMenuEntry::InitWidget(
         TEXT("GitStatusWidget"),
+        SNew(SButton)
+        .ContentPadding(FMargin(0.0f))
+        .IsEnabled_Lambda([this]() { return bAvailable && !FetchResult.IsValid(); })
+        .ToolTipText_Lambda([this]() { return GetToolbarTooltip(); })
+        .OnClicked_Lambda([this]() { FetchOrigin(); return FReply::Handled(); })
+        [
         SNew(SHorizontalBox)
         + SHorizontalBox::Slot()
         .AutoWidth()
@@ -532,6 +575,7 @@ void FGitStatusEditorModule::RegisterMenus()
                 return bComparisonAvailable ? EVisibility::Visible : EVisibility::Collapsed;
             })
             .ToolTipText_Lambda([this]() { return GetToolbarTooltip(); })
+        ]
         ],
         LOCTEXT("GitStatusToolbar", "Git Status"),
         true, false, true,
