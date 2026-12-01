@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Future.h"
 #include "Containers/Ticker.h"
 #include "Modules/ModuleManager.h"
 #include "Styling/SlateColor.h"
@@ -17,6 +18,7 @@ public:
 
 private:
     void RefreshStatus();
+    void FetchOrigin();
     void RegisterMenus();
     void RegisterWatchers();
     void StopWatchers();
@@ -39,6 +41,9 @@ private:
     FString Details;
     FString ComparisonBranch;
     FString ComparisonDetails;
+    FString FetchDetails;
+    TFuture<TPair<bool, FString>> FetchResult;
+    bool bFetchFailed = false;
     int32 BehindComparison = 0;
     int32 AheadComparison = 0;
     bool bComparisonAvailable = false;
