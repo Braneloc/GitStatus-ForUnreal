@@ -1,6 +1,10 @@
 # GitStatus for Unreal
 
-A lightweight, **editor-only C++ Unreal Engine plugin** showing the current Git repository, branch, working-tree status, and how far the current branch is ahead of or behind the team's shared branch alongside the Level Editor's Play controls. No Blueprint nodes, GitHub login or network requests. Git status remains read-only.
+A lightweight, **editor-only C++ Unreal Engine plugin** showing the current Git repository, branch, working-tree status, and how far the current branch is ahead of or behind the team's shared branch alongside the Level Editor's Play controls. No separate GitHub login is required. Clicking the toolbar requests a Git fetch through the existing Git installation.
+
+## Click to fetch (0.5.2)
+
+Click anywhere on the Git status display to fetch `origin` on a background thread. The display shows fetching progress, prevents duplicate requests, reports failure in the label and tooltip, and recalculates the branch comparison on completion. This never pulls, merges, switches branches, stages, commits or pushes; fetch only updates Git metadata. The older version notes below describe historical behaviour.
 
 ## Blueprint editing (0.5.0 source preview)
 
@@ -30,13 +34,13 @@ Next to the existing repository / branch / Clean-or-Modified display, GitStatus 
 
 The comparison **prefers `origin/Development`** when that remote-tracking branch exists, otherwise uses the remote's default `origin/HEAD` reference (e.g. `main`). If neither is available it hides the comparison rather than inventing a status.
 
-**Fetch Origin in GitHub Desktop or SourceTree to update the remote-tracking references.** GitStatus itself does not fetch or merge: it reads your local Git state using `git rev-list --left-right --count origin/Development...HEAD`. The display refreshes on relevant file-system events, when Unreal regains focus, or at the two-minute fallback. It requires no Git upstream reconfiguration. Pull Origin still tracks each person's own personal remote branch.
+**Click the GitStatus display (0.5.2 or newer), or Fetch Origin in GitHub Desktop or SourceTree, to update remote-tracking references.** The comparison itself does not fetch or merge: it reads your local Git state using `git rev-list --left-right --count origin/Development...HEAD`. The display refreshes on relevant file-system events, when Unreal regains focus, or at the two-minute fallback. It requires no Git upstream reconfiguration. Pull Origin still tracks each person's own personal remote branch.
 
 Hover for detailed repository, file and divergence information. Changed/untracked entries are shown correctly as **1 entry** or **N entries**. The status refreshes on relevant changes, focus return, and a two-minute fallback; the interval is not displayed in the tooltip.
 
 **The existing precompiled Unreal 5.7 ZIP is version 0.2.1 and does not include this feature.** Compile GitStatus 0.3.0 for Unreal 5.7 / 5.8 and test it before replacing any installed binaries.
 
-The repository name is obtained from the local `origin` remote URL when available, with a fallback to the local repository folder. Supports Git worktrees and nested Unreal project folders. **Read-only:** does not switch branches, fetch, stage, pull, push or modify files.
+The repository name is obtained from the local `origin` remote URL when available, with a fallback to the local repository folder. Supports Git worktrees and nested Unreal project folders. Does not switch branches, stage, pull, push or modify working-tree files. Clicking the display explicitly fetches Origin.
 
 ### Automatic refresh (source version 0.3.1)
 
@@ -47,7 +51,7 @@ The repository name is obtained from the local `origin` remote URL when availabl
 - A **two-minute fallback check** catches missed events, directories that could not be watched, and changes outside those project folders.
 - A light one-second scheduling tick checks for pending work; **it does not run Git once a second**.
 
-GitStatus's **Git features remain read-only**: they do not fetch, merge, pull, push, or change Git upstream configuration. Use Fetch Origin in SourceTree/GitHub Desktop to update remote references, and GitStatus will notice the changes. The previous 15-second Git polling has been removed.
+GitStatus 0.3.1 did not fetch, merge, pull, push, or change Git upstream configuration. In 0.5.2 and newer the explicit toolbar click fetches Origin; other status refreshes remain local. The previous 15-second Git polling has been removed.
 
 **Version 0.3.1 has not yet been compiled and runtime-tested on Unreal 5.7 or 5.8.** The published 5.7 ZIP is still the working 0.2.1 binary. Do not replace the team build until 0.3.1 has been tested.
 
