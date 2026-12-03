@@ -1,6 +1,7 @@
 #include "GitStatusDataSchemaLibrary.h"
 
 #include "Editor.h"
+#include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/DataTable.h"
 #include "Engine/UserDefinedEnum.h"
@@ -9,6 +10,7 @@
 #include "Kismet2/EnumEditorUtils.h"
 #include "Kismet2/StructureEditorUtils.h"
 #include "ScopedTransaction.h"
+#include "UObject/Package.h"
 #include "UserDefinedStructure/UserDefinedStructEditorData.h"
 #if __has_include("StructUtils/UserDefinedStruct.h")
 #include "StructUtils/UserDefinedStruct.h"
@@ -139,8 +141,12 @@ FString UGitStatusDataSchemaLibrary::AddStructureField(UObject* Asset, const FSt
         }
     if (AddedCount != 1 || !FStructureEditorUtils::RenameVariable(Structure, AddedGuid, FieldName))
         return TEXT("Failed: field was added but could not be identified or renamed. Inspect and undo before saving.");
-    if (SaveGame)
-        FStructureEditorUtils::ChangeSaveGameEnabled(Structure, AddedGuid, true);
+    for (const FStructVariableDescription& Member : FStructureEditorUtils::GetVarDesc(Structure))
+        if (Member.VarGuid == AddedGuid && bool(Member.bEnableSaveGame) != SaveGame)
+        {
+            FStructureEditorUtils::ChangeSaveGameEnabled(Structure, AddedGuid, SaveGame);
+            break;
+        }
     for (const FStructVariableDescription& Member : FStructureEditorUtils::GetVarDesc(Structure))
         if (Member.VarGuid == AddedGuid && Member.FriendlyName == FieldName &&
             Matches(Member, Type) && bool(Member.bEnableSaveGame) == SaveGame)
