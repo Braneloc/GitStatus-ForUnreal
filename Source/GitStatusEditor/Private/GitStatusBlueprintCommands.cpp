@@ -23,7 +23,11 @@
 #include "K2Node_BreakStruct.h"
 #include "K2Node_SetFieldsInStruct.h"
 #include "K2Node_DynamicCast.h"
+#if __has_include("StructUtils/UserDefinedStruct.h")
+#include "StructUtils/UserDefinedStruct.h"
+#else
 #include "Engine/UserDefinedStruct.h"
+#endif
 #include "Components/ChildActorComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/SCS_Node.h"
