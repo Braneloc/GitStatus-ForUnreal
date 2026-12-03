@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 9,
-  "VersionName": "0.5.2",
+  "Version": 10,
+  "VersionName": "0.5.3",
   "FriendlyName": "GitStatus",
-  "Description": "Git status toolbar with click-to-fetch Origin and allowlisted local editor and Blueprint commands; no network listener.",
+  "Description": "Git status toolbar with allowlisted editor commands and editor-only data schema helpers; no network listener.",
   "Category": "Editor",
   "CreatedBy": "Braneloc and ChatGPT",
   "CanContainContent": false,
