@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 10,
-  "VersionName": "0.5.3",
+  "Version": 11,
+  "VersionName": "0.5.4",
   "FriendlyName": "GitStatus",
   "Description": "Git status toolbar with allowlisted editor commands and editor-only data schema helpers; no network listener.",
   "Category": "Editor",

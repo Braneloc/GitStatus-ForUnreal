@@ -19,6 +19,11 @@
 #include "Engine/TimelineTemplate.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
+#include "K2Node_MakeStruct.h"
+#include "K2Node_BreakStruct.h"
+#include "K2Node_SetFieldsInStruct.h"
+#include "K2Node_DynamicCast.h"
+#include "Engine/UserDefinedStruct.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/SCS_Node.h"
@@ -130,6 +135,13 @@ namespace GitStatusBlueprintCommands
             Entry->SetStringField(TEXT("Name"), Pin->PinName.ToString());
             Entry->SetStringField(TEXT("Direction"), Pin->Direction == EGPD_Output ? TEXT("Output") : TEXT("Input"));
             Entry->SetStringField(TEXT("Type"), Pin->PinType.PinCategory.ToString());
+            Entry->SetStringField(TEXT("SubCategory"), Pin->PinType.PinSubCategory.ToString());
+            Entry->SetStringField(TEXT("TypeObject"), GetPathNameSafe(Pin->PinType.PinSubCategoryObject.Get()));
+            Entry->SetNumberField(TEXT("Container"), static_cast<int32>(Pin->PinType.ContainerType));
+            Entry->SetBoolField(TEXT("Reference"), Pin->PinType.bIsReference);
+            Entry->SetBoolField(TEXT("Hidden"), Pin->bHidden);
+            if (Pin->ParentPin)
+                Entry->SetStringField(TEXT("ParentPin"), Pin->ParentPin->PinId.ToString());
             Entry->SetStringField(TEXT("Default"), Pin->DefaultValue);
             Entry->SetStringField(TEXT("Object"), GetPathNameSafe(Pin->DefaultObject));
             Entry->SetBoolField(TEXT("Orphaned"), Pin->bOrphanedPin);
@@ -607,6 +619,10 @@ namespace GitStatusBlueprintCommands
         const FString NodeType = Field(Request, TEXT("NodeType"));
         UFunction* Function = nullptr;
         FObjectProperty* ComponentProperty = nullptr;
+        UClass* ExternalClass = nullptr;
+        UClass* CastClass = nullptr;
+        UScriptStruct* Structure = nullptr;
+        TSet<FName> SelectedFields;
         const FString Member = Field(Request, TEXT("FunctionName"));
         const FName MemberName(*Member);
         double Duration = 0.4;
@@ -672,10 +688,83 @@ namespace GitStatusBlueprintCommands
                     return false;
                 }
             }
+            else if (NodeType == TEXT("MakeStruct") || NodeType == TEXT("BreakStruct") ||
+                NodeType == TEXT("SetStructMembers"))
+            {
+                const FString StructurePath = Field(Request, TEXT("ObjectPath"));
+                if (StructurePath.StartsWith(TEXT("/Game/")) || StructurePath.StartsWith(TEXT("/Script/")))
+                    Structure = LoadObject<UScriptStruct>(nullptr, *StructurePath);
+                if (!Structure || (!Structure->IsA<UUserDefinedStruct>() && !Structure->GetBoolMetaData(TEXT("BlueprintType"))))
+                {
+                    Message = TEXT("Expected an exact Blueprint-visible struct object path.");
+                    return false;
+                }
+                if (NodeType == TEXT("SetStructMembers"))
+                {
+                    TArray<FString> Names;
+                    Field(Request, TEXT("Value")).ParseIntoArray(Names, TEXT(","), true);
+                    if (Names.IsEmpty() || Names.Num() > 64)
+                    {
+                        Message = TEXT("Specify the exact internal names of the members to change.");
+                        return false;
+                    }
+                    for (FString Name : Names)
+                    {
+                        Name.TrimStartAndEndInline();
+                        const FName FieldName(*Name);
+                        const FProperty* Property = FindFProperty<FProperty>(Structure, FieldName);
+                        if (!Property || !Property->HasAnyPropertyFlags(CPF_BlueprintVisible) ||
+                            Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly) || SelectedFields.Contains(FieldName))
+                        {
+                            Message = TEXT("Unknown, duplicate or non-writable struct field: ") + Name;
+                            return false;
+                        }
+                        SelectedFields.Add(FieldName);
+                    }
+                }
+            }
+            else if (NodeType == TEXT("CastObject"))
+            {
+                const FString ClassPath = Field(Request, TEXT("ObjectPath"));
+                if (ClassPath.StartsWith(TEXT("/Game/")) || ClassPath.StartsWith(TEXT("/Script/")))
+                    CastClass = LoadObject<UClass>(nullptr, *ClassPath);
+                if (!CastClass || CastClass->HasAnyClassFlags(CLASS_Interface | CLASS_Deprecated | CLASS_NewerVersionExists))
+                {
+                    Message = TEXT("Expected a valid object class for a dynamic cast.");
+                    return false;
+                }
+            }
+            else if (NodeType == TEXT("SplitStructPin"))
+            {
+                if (!Pin || Pin->bOrphanedPin || Pin->bHidden || !Pin->LinkedTo.IsEmpty() ||
+                    !Pin->SubPins.IsEmpty() || !Schema->CanSplitStructPin(*Pin))
+                {
+                    Message = TEXT("Expected an unconnected splittable struct pin.");
+                    return false;
+                }
+            }
             else if (NodeType == TEXT("VariableGet") || NodeType == TEXT("VariableSet"))
             {
-                FProperty* Property = Blueprint->SkeletonGeneratedClass ?
-                    FindFProperty<FProperty>(Blueprint->SkeletonGeneratedClass, MemberName) : nullptr;
+                const FString ClassPath = Field(Request, TEXT("FunctionClass"));
+                UClass* VariableClass = Blueprint->SkeletonGeneratedClass;
+                if (!ClassPath.IsEmpty())
+                {
+                    if (ClassPath.StartsWith(TEXT("/Game/")) || ClassPath.StartsWith(TEXT("/Script/")))
+                        ExternalClass = LoadObject<UClass>(nullptr, *ClassPath);
+                    if (!ExternalClass || ExternalClass->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists))
+                    {
+                        Message = TEXT("Expected an exact current external class path.");
+                        return false;
+                    }
+                    VariableClass = ExternalClass;
+                }
+                FProperty* Property = VariableClass ? FindFProperty<FProperty>(VariableClass, MemberName) : nullptr;
+                if (ExternalClass && Property && (Property->HasAnyPropertyFlags(CPF_NativeAccessSpecifierPrivate | CPF_NativeAccessSpecifierProtected) ||
+                    Property->GetBoolMetaData(TEXT("Private")) || Property->GetBoolMetaData(TEXT("BlueprintProtected"))))
+                {
+                    Message = TEXT("External members must be publicly accessible.");
+                    return false;
+                }
                 if (!Property || !Property->HasAnyPropertyFlags(CPF_BlueprintVisible) ||
                     (NodeType == TEXT("VariableSet") && Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly)))
                 {
@@ -685,7 +774,7 @@ namespace GitStatusBlueprintCommands
             }
             else if (NodeType != TEXT("SpawnActor") && NodeType != TEXT("Branch"))
             {
-                Message = TEXT("Supported node types: CallFunction, CallArrayFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet, Timeline, ComponentEvent.");
+                Message = TEXT("Supported node types: CallFunction, CallArrayFunction, SpawnActor, Branch, CustomEvent, VariableGet, VariableSet, Timeline, ComponentEvent, MakeStruct, BreakStruct, SetStructMembers, CastObject, SplitStructPin.");
                 return false;
             }
         }
@@ -830,11 +919,72 @@ namespace GitStatusBlueprintCommands
                 Creator.Finalize();
                 Created = NewNode;
             }
+            else if (NodeType == TEXT("MakeStruct"))
+            {
+                FGraphNodeCreator<UK2Node_MakeStruct> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->StructType = Structure;
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("BreakStruct"))
+            {
+                FGraphNodeCreator<UK2Node_BreakStruct> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->StructType = Structure;
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("SetStructMembers"))
+            {
+                FGraphNodeCreator<UK2Node_SetFieldsInStruct> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->StructType = Structure;
+                Creator.Finalize();
+                TSet<FName> VisibleFields;
+                for (FOptionalPinFromProperty& Option : NewNode->ShowPinForProperties)
+                {
+                    Option.bShowPin = SelectedFields.Contains(Option.PropertyName);
+                    if (Option.bShowPin)
+                        VisibleFields.Add(Option.PropertyName);
+                }
+                if (VisibleFields.Num() != SelectedFields.Num())
+                {
+                    FBlueprintEditorUtils::RemoveNode(Blueprint, NewNode, true);
+                    Message = TEXT("Selected fields are not all supported by this struct node. No new node retained.");
+                    return false;
+                }
+                NewNode->ReconstructNode();
+                for (const FName Name : SelectedFields)
+                    if (!NewNode->FindPin(Name, EGPD_Input))
+                    {
+                        FBlueprintEditorUtils::RemoveNode(Blueprint, NewNode, true);
+                        Message = TEXT("Selected member pin was not allocated. No new node retained.");
+                        return false;
+                    }
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("CastObject"))
+            {
+                FGraphNodeCreator<UK2Node_DynamicCast> Creator(*Graph);
+                auto NewNode = Creator.CreateNode();
+                NewNode->TargetType = CastClass;
+                Creator.Finalize();
+                Created = NewNode;
+            }
+            else if (NodeType == TEXT("SplitStructPin"))
+            {
+                Schema->SplitPin(Pin);
+                Created = Node;
+            }
             else if (NodeType == TEXT("VariableGet"))
             {
                 FGraphNodeCreator<UK2Node_VariableGet> Creator(*Graph);
                 auto NewNode = Creator.CreateNode();
-                NewNode->VariableReference.SetSelfMember(MemberName);
+                if (ExternalClass)
+                    NewNode->VariableReference.SetExternalMember(MemberName, ExternalClass);
+                else
+                    NewNode->VariableReference.SetSelfMember(MemberName);
                 Creator.Finalize();
                 Created = NewNode;
             }
@@ -842,7 +992,10 @@ namespace GitStatusBlueprintCommands
             {
                 FGraphNodeCreator<UK2Node_VariableSet> Creator(*Graph);
                 auto NewNode = Creator.CreateNode();
-                NewNode->VariableReference.SetSelfMember(MemberName);
+                if (ExternalClass)
+                    NewNode->VariableReference.SetExternalMember(MemberName, ExternalClass);
+                else
+                    NewNode->VariableReference.SetSelfMember(MemberName);
                 Creator.Finalize();
                 Created = NewNode;
             }
@@ -858,8 +1011,11 @@ namespace GitStatusBlueprintCommands
                 Created = Creator.CreateNode();
                 Creator.Finalize();
             }
-            Created->NodePosX = static_cast<int32>(FMath::Clamp(X, -100000.0, 100000.0));
-            Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
+            if (NodeType != TEXT("SplitStructPin"))
+            {
+                Created->NodePosX = static_cast<int32>(FMath::Clamp(X, -100000.0, 100000.0));
+                Created->NodePosY = static_cast<int32>(FMath::Clamp(Y, -100000.0, 100000.0));
+            }
             ResultNode = Created->NodeGuid;
         }
         if (Add && (NodeType == TEXT("CustomEvent") || NodeType == TEXT("Timeline") || NodeType == TEXT("ComponentEvent")))

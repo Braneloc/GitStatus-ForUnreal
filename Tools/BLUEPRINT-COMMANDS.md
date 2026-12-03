@@ -56,3 +56,21 @@ All additions use the existing BlueprintInspect / BlueprintAddNode actions and c
 - CallArrayFunction: FunctionClass and FunctionName identify a Blueprint-callable array function.
 
 Inspect and compile after each structural operation, and save only after a successful compile. A successful compile does not establish the in-game behaviour: test on a disposable actor before using the gate prefab. Test undo, revision rejection, closed-transform preservation and trigger collisions before deployment. Do not distribute this preview without matching engine build and runtime acceptance.
+
+
+## 0.5.4 lifecycle authoring preview
+
+All operations remain editor-only, require confirmation and the current graph revision, and do not save automatically. Use the existing BlueprintAddNode action.
+
+| NodeType | Additional arguments |
+| --- | --- |
+| MakeStruct | ObjectPath: exact Blueprint-visible script struct |
+| BreakStruct | ObjectPath: exact Blueprint-visible script struct |
+| SetStructMembers | ObjectPath: struct; Value: comma-separated exact internal reflected names of the fields to modify |
+| CastObject | ObjectPath: exact object class (generated class path for Blueprints) |
+| VariableGet / VariableSet | FunctionName: member name; optional FunctionClass: exact external owner class |
+| SplitStructPin | Node, Pin: current GUIDs of an unconnected splittable struct pin |
+
+Other fields are Graph, Revision, and optional X/Y for new node positions. Struct field names may contain Unreal's generated GUID suffixes: inspect the actual type rather than guessing. SetStructMembers exposes only selected fields; connect the struct reference before setting values. Inspect after reconstruction. For external access, connect the returned target pin to the correct object; handle failed casts explicitly. Pin inspection now includes type object, subcategory, container, reference, hidden and parent pin metadata. This does not change the existing connection policy.
+
+Acceptance before deployment: build against the actual installed Unreal 5.7 engine; in a disposable Blueprint create and connect a custom struct, split a nested row handle, modify a single member while preserving other sentinel values, cast a spawned actor, set an external struct member, compile, save/reopen and verify the values in Play. Reject stale revisions, invalid classes, private or read-only external members, duplicate/invalid struct fields, linked split pins, and editing in Play. Verify undo and existing commands. No automated build or runtime acceptance is claimed by this source revision.
